@@ -1,4 +1,9 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import {
+  GoogleGenAI,
+  Type,
+  type GenerateContentParameters,
+  type GenerateContentResponse,
+} from '@google/genai';
 import type {
   AnalysisFocusMode,
   ChatRequestBody,
@@ -28,6 +33,17 @@ function getGeminiClient(): GoogleGenAI {
   });
 }
 
+function isTransientHighDemandError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /503|UNAVAILABLE|high demand|overloaded|429|RESOURCE_EXHAUSTED|fetch failed/i.test(
+    msg,
+  );
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export class GeminiVisionProvider implements VisionProvider {
   public readonly name = 'gemini';
   public readonly model: string;
@@ -39,12 +55,48 @@ export class GeminiVisionProvider implements VisionProvider {
         : 'gemini-4-hydrogen';
   }
 
+  /**
+   * Executes generateContent with automatic exponential backoff retry and
+   * seamless fallback between active multimodal models when 503 high-demand spikes occur.
+   */
+  private async generateWithFallback(
+    params: Omit<GenerateContentParameters, 'model'>,
+  ): Promise<{ response: GenerateContentResponse; usedModel: string }> {
+    const ai = getGeminiClient();
+    const candidateModels = Array.from(
+      new Set([this.model, 'gemini-3.1-flash-lite', 'gemini-4-hydrogen']),
+    );
+
+    let lastError: unknown = null;
+
+    for (const candidateModel of candidateModels) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const response = await ai.models.generateContent({
+            ...params,
+            model: candidateModel,
+          });
+          return { response, usedModel: candidateModel };
+        } catch (err) {
+          lastError = err;
+          if (!isTransientHighDemandError(err)) {
+            throw err;
+          }
+          // Wait briefly before retrying or falling back to the alternate model
+          await sleep(400 * (attempt + 1));
+        }
+      }
+    }
+
+    throw lastError instanceof Error
+      ? lastError
+      : new Error('The AI vision service is temporarily busy. Please try again in a moment.');
+  }
+
   public async classifyFlower(params: {
     image: EncodedImagePayload;
     language: SupportedLanguage;
   }): Promise<FlowerClassificationResult> {
-    const ai = getGeminiClient();
-
     const systemInstruction = `You are a botanical computer vision specialist trained on the classic 3-class Iris flower dataset (Iris Setosa, Iris Versicolor, Iris Virginica) as well as universal flower and object recognition.
 Analyze the uploaded image carefully:
 1. Determine if the image shows an Iris flower belonging to one of the 3 target classes:
@@ -55,8 +107,7 @@ Analyze the uploaded image carefully:
 3. If the image is a different flower (e.g., Hibiscus, Rose, Sunflower) or a non-flower object, still provide the closest Iris class distribution for comparison, set isIrisGenus to false, set predictedClass to "Other Flower / Object" (or the closest Iris class if it is an Iris), and clearly identify the true flower/object in detectedCommonName and scientificName.
 4. Provide both English and Arabic summaries and visual traits so the student can view the result in either language instantaneously.`;
 
-    const response = await ai.models.generateContent({
-      model: this.model,
+    const { response, usedModel } = await this.generateWithFallback({
       contents: {
         parts: [
           {
@@ -197,13 +248,9 @@ Analyze the uploaded image carefully:
       },
       followUpSuggestions: Array.isArray(parsed.followUpSuggestions)
         ? parsed.followUpSuggestions
-        : [
-            'How can I tell Iris Setosa apart from Iris Versicolor?',
-            'What are the typical petal and sepal measurements for this species?',
-            'Where does this Iris species grow naturally?',
-          ],
+        : [],
       provider: this.name,
-      model: this.model,
+      model: usedModel,
       analyzedAt: new Date().toISOString(),
     };
   }
@@ -213,7 +260,6 @@ Analyze the uploaded image carefully:
     language: SupportedLanguage;
     focusMode: AnalysisFocusMode;
   }): Promise<ImageAnalysisResult> {
-    const ai = getGeminiClient();
     const langLabel =
       params.language === 'ar'
         ? 'Arabic (العربية الفصحى الواضحة)'
@@ -244,8 +290,7 @@ CRITICAL RULES:
       },
     }));
 
-    const response = await ai.models.generateContent({
-      model: this.model,
+    const { response, usedModel } = await this.generateWithFallback({
       contents: {
         parts: [
           ...imageParts,
@@ -389,7 +434,7 @@ CRITICAL RULES:
         : [],
       language: params.language,
       provider: this.name,
-      model: this.model,
+      model: usedModel,
       analyzedAt: new Date().toISOString(),
       imageCount: params.images.length,
     };
@@ -400,11 +445,9 @@ CRITICAL RULES:
     imageB: EncodedImagePayload;
     language: SupportedLanguage;
   }): Promise<ImageComparisonResult> {
-    const ai = getGeminiClient();
     const langLabel = params.language === 'ar' ? 'Arabic (العربية)' : 'English';
 
-    const response = await ai.models.generateContent({
-      model: this.model,
+    const { response, usedModel } = await this.generateWithFallback({
       contents: {
         parts: [
           {
@@ -479,13 +522,12 @@ CRITICAL RULES:
         : [],
       language: params.language,
       provider: this.name,
-      model: this.model,
+      model: usedModel,
       analyzedAt: new Date().toISOString(),
     };
   }
 
   public async chatAboutImages(params: ChatRequestBody): Promise<ChatResponseBody> {
-    const ai = getGeminiClient();
     const langLabel = params.language === 'ar' ? 'Arabic (العربية)' : 'English';
 
     const imageParts = params.images.map((img) => ({
@@ -509,8 +551,7 @@ CRITICAL RULES:
       .filter(Boolean)
       .join('\n\n');
 
-    const response = await ai.models.generateContent({
-      model: this.model,
+    const { response, usedModel } = await this.generateWithFallback({
       contents: {
         parts: [...imageParts, { text: promptText }],
       },
@@ -526,7 +567,7 @@ CRITICAL RULES:
           ? 'لم أتمكن من استخراج إجابة إضافية من الصورة.'
           : 'Unable to determine additional details from the image.'),
       provider: this.name,
-      model: this.model,
+      model: usedModel,
     };
   }
 }

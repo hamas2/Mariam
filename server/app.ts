@@ -41,11 +41,14 @@ function handleApiError(res: Response, error: unknown): void {
   }
 
   const rawMsg = error instanceof Error ? error.message : 'Unexpected server error';
-  const statusMatch = /429|RESOURCE_EXHAUSTED|quota/i.test(rawMsg)
-    ? 429
-    : /401|403|PERMISSION_DENIED|API_KEY_INVALID/i.test(rawMsg)
-      ? 403
-      : 500;
+  const is503 = /503|UNAVAILABLE|high demand|overloaded/i.test(rawMsg);
+  const statusMatch = is503
+    ? 503
+    : /429|RESOURCE_EXHAUSTED|quota/i.test(rawMsg)
+      ? 429
+      : /401|403|PERMISSION_DENIED|API_KEY_INVALID/i.test(rawMsg)
+        ? 403
+        : 500;
 
   res.status(statusMatch).json({
     error:
@@ -53,13 +56,17 @@ function handleApiError(res: Response, error: unknown): void {
         ? 'AI API key is missing or invalid. Please check your GEMINI_API_KEY or OPENAI_API_KEY environment variable.'
         : statusMatch === 429
           ? 'AI provider rate limit or quota reached. Please wait a moment and try again.'
-          : rawMsg,
+          : statusMatch === 503
+            ? 'The AI model is experiencing high demand right now. Please click Retry in a few seconds.'
+            : rawMsg,
     code:
       statusMatch === 403
         ? 'API_KEY_ERROR'
         : statusMatch === 429
           ? 'QUOTA_EXCEEDED'
-          : 'PROVIDER_ERROR',
+          : statusMatch === 503
+            ? 'MODEL_BUSY'
+            : 'PROVIDER_ERROR',
   });
 }
 
