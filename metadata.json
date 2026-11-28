@@ -1,0 +1,8 @@
+{
+  "name": "AI Flower Classifier",
+  "description": "Streamlit-style AI Flower Classifier (Iris Setosa, Iris Versicolor, Iris Virginica) and universal multimodal image recognition app with 1-click Single HTML export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
